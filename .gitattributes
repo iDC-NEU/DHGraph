@@ -1,0 +1,9 @@
+*.sh text eol=lf
+*.proto text eol=lf
+*.md text eol=lf
+*.cmake text eol=lf
+CMakeLists.txt text eol=lf
+.gitignore text eol=lf
+tools/*.py text eol=lf
+# Preserve raw validation evidence, including original whitespace and line endings.
+validation/** -text -whitespace

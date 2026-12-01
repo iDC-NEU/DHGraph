@@ -1,0 +1,114 @@
+--- DB4-reader
++++ shared-reader-repair
+@@ -987,51 +987,23 @@
+       // 妫€鏌ntry鏄惁鍚堟硶
+       bool check_entry_valid() {
+         assert(it != nullptr && it->valid());
+-        if (it->sequence() > seq_) {  // 璇讳笉鍒扮殑鐗堟湰锛屽お鏂颁簡
+-          return false;
+-        }
++        while (it->valid()) {
++          if (it->sequence() > seq_) return false;
++          bool deleted = it->marker() && it->sequence() < seq_;
+ #ifdef DEL_EDGE_SEPARATE
+-        if (!curr_have_map_) {
+-          // return !(it == nullptr) && it->valid();
+-          // std::cout << " debug...1" << std::endl;
+-          // std::cout << "   dst=" << it->dst_id()
+-          //           << " seq=" << it->sequence()
+-          //           << " mk=" << it->marker()
+-          //           << std::endl;
+-          if (it->marker() && it->sequence() < seq_) {
+-            // std::cout << "   debug...2" << std::endl;
+-            it->next();
+-            if (!it->IsMemTable()) { // 濡傛灉涓嶆槸memtable
+-              assert(it != nullptr); // 涓嬩竴鏉℃槸琚垹闄ょ殑璁板綍 娉ㄦ剰瀵逛簬memtable鐨勪笉锟?
+-              it->next();
+-            }
+-            return it->valid() && check_entry_valid();
+-          }
+-        } else {
+-          SequenceNumber_t eid = it->sequence();
+           SequenceNumber_t del_time;
+-          if (del_record_manager_->get_time(
+-                  curr_deleted_edge_map_, eid, del_time)
+-              && del_time < seq_) {
+-            // std::cout << " find eid->time: " << eid << "->" << del_time << std::endl;
+-            // std::cout << "  this is: dst=" << it->dst_id()
+-            //           << " seq=" << it->sequence()
+-            //           << std::endl;
+-            it->next();
+-            if (!it->IsMemTable()) { // 濡傛灉涓嶆槸memtable
+-              assert(it != nullptr); // 涓嬩竴鏉℃槸琚垹闄ょ殑璁板綍 娉ㄦ剰瀵逛簬memtable鐨勪笉锟?
+-              it->next();
+-            }
+-            return it->valid() && check_entry_valid();
+-          } else {
+-            return true;
+-          }
+-        }
+-#endif
+-        return true;
+-      }
+-
+-      // 鎵惧埌绗竴涓悎娉曟寚锟?
++          deleted = deleted || (curr_have_map_ &&
++              del_record_manager_->get_time(curr_deleted_edge_map_, it->sequence(), del_time) && del_time < seq_);
++#endif
++          if (!deleted) return true;
++          // Materialized iterators have one winner per dst; raw SSTs may
++          // retain multiple versions. Skip this key, never an assumed pair.
++          const auto deleted_dst = it->dst_id();
++          do { it->next(); } while (it->valid() && it->dst_id() == deleted_dst);
++        }
++        return false;
++      }
++
+       void findFirstValid() {
+         it = nullptr;
+         while (!it_array.empty()) {
+@@ -1046,7 +1018,7 @@
+                                                             curr_deleted_edge_map_);
+ #endif
+           while (it->valid() && !check_entry_valid()) {
+-            it->next();
++            if (it->valid()) it->next();
+           }
+           if (it->valid()) {
+             return;
+@@ -1061,7 +1033,8 @@
+           if (!valid()) {
+             return;
+           }
+-          it->next();
++          const auto previous_dst = it->dst_id();
++          do { it->next(); } while (it->valid() && it->dst_id() == previous_dst);
+ 
+           if (!valid()) {
+             // The active iterator is always the top of it_array; drop it
+@@ -1265,6 +1238,10 @@
+         winners.clear();
+ 
+         for (auto& w : it_array) {
++#ifdef DEL_EDGE_SEPARATE
++          EidToTimeMap* source_deletions = nullptr;
++          const bool has_source_deletions = del_record_manager_->find_eidmap(w.get_fid(), source_deletions);
++#endif
+           for (; w.valid(); w.next()) {
+             if (w.sequence() > seq_) {
+               continue;  // snapshot filter (same as check_entry_valid)
+@@ -1272,7 +1249,13 @@
+             const char* pp = nullptr;
+             size_t pl = 0;
+             w.property_view(&pp, &pl);
+-            entries.push_back({w.dst_id(), w.sequence(), w.marker(), pp,
++            bool marker = w.marker();
++#ifdef DEL_EDGE_SEPARATE
++            SequenceNumber_t delete_time;
++            marker = marker || (has_source_deletions &&
++                del_record_manager_->get_time(source_deletions, w.sequence(), delete_time) && delete_time < seq_);
++#endif
++            entries.push_back({w.dst_id(), w.sequence(), marker, pp,
+                                static_cast<uint32_t>(pl)});
+           }
+         }

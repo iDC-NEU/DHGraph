@@ -1,0 +1,266 @@
+diff --git a/app/sssp.h b/app/sssp.h
+index 24346a1..c2f469e 100755
+--- a/app/sssp.h
++++ b/app/sssp.h
+@@ -3,6 +3,7 @@
+ #include <algorithm>
+ #include <atomic>
+ #include <charconv>
++#include <chrono>
+ #include <cstdint>
+ #include <iostream>
+ #include <limits>
+@@ -36,6 +37,11 @@ int run_sssp(lsmgraph::LSMGraph* gStore,
+         std::cerr << "SSSP: invalid source, threads, adjacency, frontier mode or bucket width\n";
+         return 1;
+     }
++    // get_edges(src, vector) always reads the latest state.
++    if (FLAGS_get_edges_type == "vector" && seq != lsmgraph::MAX_SEQ_ID) {
++        std::cerr << "SSSP: vector adjacency cannot read a snapshot sequence\n";
++        return 1;
++    }
+     std::cout << " source=" << root << " sssp_frontier_mode=" << mode
+               << " bucket_width=" << FLAGS_sssp_bucket_width << std::endl;
+ 
+@@ -49,6 +55,14 @@ int run_sssp(lsmgraph::LSMGraph* gStore,
+     struct Task { Vertex vertex; value_t distance; };
+     // O(pending vertices); do not copy the complete distance array each round.
+     std::vector<std::vector<Task>> tasks(FLAGS_thread_num);
++    // Per-round phase clocks only; they do not change scheduling or work.
++    using Clock = std::chrono::steady_clock;
++    const auto ms = [](Clock::time_point a, Clock::time_point b) {
++        return std::chrono::duration<double, std::milli>(b - a).count();
++    };
++    std::vector<double> owner_ms(FLAGS_thread_num);
++    double capture_total = 0, select_total = 0, relax_total = 0;
++    double relax_max_total = 0, relax_avg_total = 0;
+ 
+     const auto visit = [&](Vertex src, value_t source_distance,
+                            uint64_t& scanned, Bitmap* output) {
+@@ -79,6 +93,8 @@ int run_sssp(lsmgraph::LSMGraph* gStore,
+             std::vector<lsmgraph::Edge> adjacent;
+             gStore->get_edges(src, adjacent);
+             for (const auto& edge : adjacent) {
++                // Vector reads return deletion markers; the iterator drops them.
++                if (edge.marker()) continue;
+                 const auto payload = edge.property();
+                 relax(edge.destination(), payload);
+             }
+@@ -123,6 +139,7 @@ int run_sssp(lsmgraph::LSMGraph* gStore,
+         for (;;) {
+             value_t minimum = infinity;
+             uint64_t pending_vertices = 0;
++            const auto capture_begin = Clock::now();
+             for (auto& local : tasks) local.clear();
+             // No relaxation runs until every worker has captured its sources.
+             #pragma omp parallel num_threads(FLAGS_thread_num) reduction(min:minimum) reduction(+:pending_vertices)
+@@ -143,6 +160,7 @@ int run_sssp(lsmgraph::LSMGraph* gStore,
+                 }
+             }
+             if (!pending_vertices) break;
++            const auto select_begin = Clock::now();
+             const uint64_t bucket = mode == "bucket" ?
+                 static_cast<uint64_t>(minimum) / FLAGS_sssp_bucket_width : 0;
+             uint64_t selected = 0;
+@@ -163,15 +181,31 @@ int run_sssp(lsmgraph::LSMGraph* gStore,
+                 selected += keep;
+             }
+             uint64_t round_edges = 0, round_updates = 0;
++            const auto relax_begin = Clock::now();
+             #pragma omp parallel for num_threads(FLAGS_thread_num) schedule(static) reduction(+:round_edges,round_updates)
+             for (size_t owner = 0; owner < tasks.size(); ++owner) {
++                const auto owner_begin = Clock::now();
+                 for (const auto task : tasks[owner])
+                     round_updates += visit(task.vertex, task.distance, round_edges, pending.get());
++                owner_ms[owner] = ms(owner_begin, Clock::now());
+             }
++            const auto relax_end = Clock::now();
++            // An owner is one thread's share of the round (static schedule).
++            double owner_max = 0, owner_sum = 0;
++            for (const double t : owner_ms) { owner_max = std::max(owner_max, t); owner_sum += t; }
++            const double owner_avg = owner_sum / owner_ms.size();
++            const double capture = ms(capture_begin, select_begin);
++            const double select = ms(select_begin, relax_begin);
++            const double relax = ms(relax_begin, relax_end);
++            capture_total += capture; select_total += select; relax_total += relax;
++            relax_max_total += owner_max; relax_avg_total += owner_avg;
+             ++rounds; visits += selected; edges += round_edges; updates += round_updates;
+             std::cout << "step=" << rounds << " active_vertices=" << selected
+                       << " pending_vertices=" << pending_vertices << " bucket=" << bucket
+-                      << " scanned_edges=" << round_edges << " updates=" << round_updates << std::endl;
++                      << " scanned_edges=" << round_edges << " updates=" << round_updates
++                      << " capture_ms=" << capture << " select_ms=" << select
++                      << " relax_ms=" << relax << " relax_thread_max_ms=" << owner_max
++                      << " relax_thread_avg_ms=" << owner_avg << std::endl;
+             if (invalid.load(std::memory_order_relaxed)) break;
+         }
+     }
+@@ -192,7 +226,10 @@ int run_sssp(lsmgraph::LSMGraph* gStore,
+               << ",\"vertex_visits\":" << visits << ",\"scanned_edges\":" << edges
+               << ",\"successful_updates\":" << updates << ",\"bucket_width\":"
+               << FLAGS_sssp_bucket_width << ",\"property_view\":"
+-              << (FLAGS_sssp_property_view ? "true" : "false") << "}" << std::endl;
++              << (FLAGS_sssp_property_view ? "true" : "false")
++              << ",\"capture_ms\":" << capture_total << ",\"select_ms\":" << select_total
++              << ",\"relax_ms\":" << relax_total << ",\"relax_thread_max_ms\":" << relax_max_total
++              << ",\"relax_thread_avg_ms\":" << relax_avg_total << "}" << std::endl;
+     if (result) *result = std::move(values);
+     return 0;
+ }
+diff --git a/core/flags.h b/core/flags.h
+index 0b7bc10..7dae8fc 100755
+--- a/core/flags.h
++++ b/core/flags.h
+@@ -50,4 +50,5 @@ DECLARE_bool(three_layer_file_compaction);
+ DECLARE_string(sssp_frontier_mode);
+ DECLARE_uint32(sssp_bucket_width);
+ DECLARE_bool(sssp_property_view);
++DECLARE_bool(release_input_before_algorithms);
+ #endif  // FLAGS_H
+diff --git a/src/flags.cc b/src/flags.cc
+index ff60ef5..1352850 100755
+--- a/src/flags.cc
++++ b/src/flags.cc
+@@ -71,3 +71,6 @@ DEFINE_string(sssp_frontier_mode, "bucket",
+               "SSSP scheduling: legacy in-place, snapshot rounds, or distance bucket priority");
+ DEFINE_uint32(sssp_bucket_width, 16, "Positive tentative-distance bucket width for SSSP bucket mode");
+ DEFINE_bool(sssp_property_view, true, "Read iterator weights through a lifetime-bounded property view");
++DEFINE_bool(release_input_before_algorithms, false,
++            "free the loaded input edges before the algorithms (10-29 behavior); "
++            "false keeps them resident so the memory cap also limits the read phase");
+diff --git a/test/test_read_write.cpp b/test/test_read_write.cpp
+index a8ce1e7..7b3e0af 100755
+--- a/test/test_read_write.cpp
++++ b/test/test_read_write.cpp
+@@ -506,8 +506,33 @@ void read_edge(const int read_thread_num, const GraphData<vertex_t>& graphdata,
+ }
+ 
+ 
++// An --alg_app token "sssp:<mode>:<width>:<view>" (e.g. sssp:bucket:16:1)
++// runs SSSP with those settings; any other token runs as is with the
++// command-line SSSP flags. Returns the algorithm to run.
++std::string apply_alg_variant(const std::string& token,
++                              const std::string& mode, uint32_t width, bool view) {
++  FLAGS_sssp_frontier_mode = mode;
++  FLAGS_sssp_bucket_width = width;
++  FLAGS_sssp_property_view = view;
++  if (token.rfind("sssp:", 0) != 0) return token;
++  std::stringstream ss(token.substr(5));
++  std::string m, w, v;
++  if (!std::getline(ss, m, ':') || !std::getline(ss, w, ':') || !std::getline(ss, v) ||
++      w.empty() || w.size() > 9 || w.find_first_not_of("0123456789") != std::string::npos ||
++      (v != "0" && v != "1")) {
++    throw std::runtime_error("invalid SSSP variant " + token);
++  }
++  FLAGS_sssp_frontier_mode = m;
++  FLAGS_sssp_bucket_width = static_cast<uint32_t>(std::stoul(w));
++  FLAGS_sssp_property_view = v == "1";
++  return "sssp";
++}
++
+ void run_app(GraphData<vertex_t>& graphdata, lsmgraph::LSMGraph *txn){
+       /******************************** Test APP ********************************/
++    const std::string sssp_mode = FLAGS_sssp_frontier_mode;
++    const uint32_t sssp_width = FLAGS_sssp_bucket_width;
++    const bool sssp_view = FLAGS_sssp_property_view;
+     std::string alg_app = FLAGS_alg_app;
+     int repeat_time = FLAGS_test_times;
+     std::vector<std::string> alg_app_set = {
+@@ -553,8 +578,10 @@ void run_app(GraphData<vertex_t>& graphdata, lsmgraph::LSMGraph *txn){
+     // for idle work and scans index metadata, outside every algorithm timer.
+     static_cast<lsmgraph::LSMStore*>(txn)->DumpSmallVertexLayerStats("before_algorithms");
+     for (auto& alg_app : alg_app_set) {
+-      std::cout << "\n--------------------Run " << alg_app 
++      std::cout << "\n--------------------Run " << alg_app
+                 << "-------------------" << std::endl;
++      const std::string algorithm =
++          apply_alg_variant(alg_app, sssp_mode, sssp_width, sssp_view);
+       double all_run_time = 0;
+       double before = utils::get_memory_usage();
+       for (int i = 0; i < repeat_time; i++) {
+@@ -563,37 +590,38 @@ void run_app(GraphData<vertex_t>& graphdata, lsmgraph::LSMGraph *txn){
+         std::chrono::steady_clock::time_point t1 = std::chrono::steady_clock::now();
+         vertex_t vertex_num = graphdata.node_num;
+         double before = utils::get_memory_usage();
+-        if (alg_app == "bfs") {
++        if (algorithm == "bfs") {
+           if(run_bfs(txn, seq, &paired_distances))throw std::runtime_error("BFS failed");
+-        } else if (alg_app == "cc") {
++        } else if (algorithm == "cc") {
+           run_cc(txn, seq);
+-        } else if (alg_app == "tc") {
++        } else if (algorithm == "tc") {
+           run_tc(txn, seq);
+-        } else if (alg_app == "sssp") {
++        } else if (algorithm == "sssp") {
+           if(run_sssp(txn, seq, &paired_distances))throw std::runtime_error("SSSP failed");
+-        } else if (alg_app == "pagerank") {
++        } else if (algorithm == "pagerank") {
+           run_pagerank(*txn, seq);
+-        } else if (alg_app == "ppr") {
++        } else if (algorithm == "ppr") {
+           run_ppr(*txn, seq);
+-        } else if (alg_app == "lp") {
++        } else if (algorithm == "lp") {
+           run_lp(*txn, seq);
+-        } else if (alg_app == "scan") {
++        } else if (algorithm == "scan") {
+           run_scan(txn, seq);
+-        } else if (alg_app == "khop") {
++        } else if (algorithm == "khop") {
+           run_khop(txn, FLAGS_khop, seq);
+         } else {
+           std::cout << "No this type, alg_app_type=" << alg_app << std::endl;
+         }
+-        std::chrono::steady_clock::time_point t2 
++        std::chrono::steady_clock::time_point t2
+             = std::chrono::steady_clock::now();
+-        std::chrono::duration<double> time_span 
++        std::chrono::duration<double> time_span
+             = std::chrono::duration_cast<std::chrono::duration<double>>(t2 - t1);
+         all_run_time += time_span.count();
+         double over = utils::get_memory_usage();
+-        std::cout << " run_time=" << time_span.count() 
++        std::cout << " run_time=" << time_span.count()
+                   << " run_mem=" << (over - before)
+                   << std::endl;
+-        if(alg_app=="bfs"||alg_app=="sssp")lsmgraph::PairedBenchmark::Distances(alg_app,i,paired_distances);
++        // Every SSSP variant must reproduce the same distance digest.
++        if(algorithm=="bfs"||algorithm=="sssp")lsmgraph::PairedBenchmark::Distances(algorithm,i,paired_distances);
+         utils::get_io_info(alg_app + "_" + std::to_string(i) + "_");
+       }
+ 
+@@ -661,7 +689,9 @@ int main(int argc, char** argv) {
+       double before = utils::get_memory_usage();
+       std::chrono::steady_clock::time_point t1 
+           = std::chrono::steady_clock::now();
+-      for (vertex_t i = 0; i < graphdata.node_num; i++) {
++      // A reopened store (--LOAD_OLD_DATA) already restored its vertices from
++      // file.info; creating them again ran the ids past the memtable arrays.
++      for (vertex_t i = 0; !FLAGS_LOAD_OLD_DATA && i < graphdata.node_num; i++) {
+         std::string data = std::to_string(i);
+         auto src = txn->new_vertex();
+         // std::cout << " src=" << src << std::endl;
+@@ -883,14 +913,20 @@ int main(int argc, char** argv) {
+                total_sstp_bytes / 1024.0 / 1024 / 1024);
+       }
+ 
+-      // ===== Release reference edge data to free memory for page cache =====
+-      {
++      // ===== Input edge data during the algorithms =====
++      // By default the loaded input stays resident, so under the memory cap
++      // the algorithms read the SSTs from disk instead of an all-cached store.
++      // --release_input_before_algorithms restores the 10-29 behavior.
++      if (FLAGS_release_input_before_algorithms) {
+         double before_rel = utils::get_memory_usage();
+         graphdata.edges_pairs.clear();
+         graphdata.edges_pairs.shrink_to_fit();
+         std::cout << "  @release graphdata done" << std::endl;
+         double over_rel = utils::get_memory_usage();
+         printf("  @release graphdata Memory freed(GB): %.3f\n", before_rel - over_rel);
++      } else {
++        printf("  @input graphdata kept resident(GB): %.3f\n",
++               graphdata.edges_pairs.capacity() * sizeof(graphdata.edges_pairs[0]) / 1024.0 / 1024 / 1024);
+       }
+ 
+       // 闂佸搫顦遍崕鎰板礈濞嗘垟鍋撻棃娑樼骇缂佸顦叅妞ゅ繐鎳嶇划顖炴煟閻斿憡纾婚柤瀹犳硾閳绘捇骞夐崳鎲?block 闂備礁鎼粔鍫曞储瑜忓Σ鎰板焺閸愨晙姘﹀┑鐐村灦缁娀寮ㄩ懞銉х闁哄鍩堥崕鎾绘煟?

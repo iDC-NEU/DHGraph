@@ -1,0 +1,357 @@
+--- committed/app/sssp.h
++++ benchmark/app/sssp.h
+@@ -1,128 +1,129 @@
+-//
+-// Created by yusong on 2023/7/4.
+-//
+-#include <assert.h>
+-#include <set>
+-#include <algorithm>
++#pragma once
++
++#include <atomic>
++#include <charconv>
++#include <functional>
++#include <iostream>
++#include <limits>
++#include <memory>
+ #include <string>
+-#include <charconv>
+-#include <limits>
++#include <string_view>
++#include <vector>
+ #include "core/LSMGraph.h"
+ #include "core/config.h"
+ #include "util/bitmap.hpp"
+-#include "util/atomic.hpp"
+ #include "core/flags.h"
+ 
+ using value_t = int64_t;
+ 
+-int run_sssp(lsmgraph::LSMGraph *gStore, const lsmgraph::SequenceNumber_t seq = lsmgraph::MAX_SEQ_ID) {
+-    vertex_t graph_num = gStore->get_max_vertex_num();
+-    value_t DEFAULT_VALUE = std::numeric_limits<value_t>::max();
+-    lsmgraph::VertexId_t root = FLAGS_source;
++// Move optional results only after all workers finish, without copying a full array.
++int run_sssp(lsmgraph::LSMGraph* gStore,
++             const lsmgraph::SequenceNumber_t seq = lsmgraph::MAX_SEQ_ID,
++             std::vector<value_t>* result = nullptr) {
++    const lsmgraph::VertexId_t graph_num = gStore->get_max_vertex_num();
++    const value_t infinity = std::numeric_limits<value_t>::max();
++    const auto root = FLAGS_source;
+     std::cout << " source=" << root << std::endl;
+-    std::vector<value_t> values(graph_num, DEFAULT_VALUE);
+-    size_t basic_chunk = 64;
+-    Bitmap* active_out = new Bitmap(graph_num);
+-    Bitmap* active_in = new Bitmap(graph_num);
+-    active_in->clear();
+-    active_in->set_bit(root);
+-    int32_t activated = 1;
+-    values[root] = 0;
+-
+-    std::function<int32_t(lsmgraph::VertexId_t)> F;
+-
+-    if (FLAGS_get_edges_type == "vector") {
+-      F = [&](lsmgraph::VertexId_t src){
+-          value_t src_value = values[src];
+-          int32_t activated = 0;
+-          std::vector<lsmgraph::Edge> adj; 
+-          gStore->get_edges(src, adj);  // return vector
+-          for (auto e : adj) {
+-            lsmgraph::VertexId_t dst = e.destination();
+-            std::string_view payload = e.property();
+-            value_t weight = 0;
+-            auto [ptr, ec] = std::from_chars(payload.data(), payload.data() + payload.size(), weight);
+-            value_t relax_dist = values[src] + weight;
+-            if (relax_dist < values[dst]) {
+-              if (write_min(&values[dst], relax_dist)) {
+-                active_out->set_bit(dst);
+-                activated++;
+-              }
+-            }
+-          }
+-          return activated;
+-      };
+-    } else if (FLAGS_get_edges_type == "iterator") {
+-      F = [&](lsmgraph::VertexId_t src){
+-          value_t src_value = values[src];
+-          int32_t activated = 0;
+-          for(auto it_A = gStore->get_edges(src, seq); it_A.valid(); it_A.next()) {
+-            lsmgraph::VertexId_t dst = it_A.dst_id();
+-            std::string_view payload = it_A.edge_data();
+-            value_t weight = 0;
+-            auto [ptr, ec] = std::from_chars(payload.data(), payload.data() + payload.size(), weight);
+-            value_t relax_dist = values[src] + weight;
+-            // if (weight > 64) {
+-            //   std::cout << "  src=" << src << " dst=" << dst 
+-            //             << " values[src]=" << values[src]
+-            //             << " payload=" << payload
+-            //             << " it_A.edge_data().data()=" << weight
+-            //             << std::endl;
+-            // }
+-            if (relax_dist < values[dst]) {
+-              if (write_min(&values[dst], relax_dist)) {
+-                active_out->set_bit(dst);
+-                activated++;
+-              }
+-            }
+-          }
+-          return activated;
+-      };
+-    } else {
+-      std::cout << "no this type: FLAGS_get_edges_type=" 
+-                << FLAGS_get_edges_type << std::endl;
++    if (result) result->clear();
++    if (root >= graph_num || FLAGS_thread_num == 0 ||
++        (FLAGS_get_edges_type != "vector" && FLAGS_get_edges_type != "iterator")) {
++        std::cerr << "SSSP: invalid source, thread count or adjacency type\n";
++        return 1;
+     }
+ 
+-    // std::vector<lsmgraph::Edge> adj; 
+-    // gStore->get_edges(0, adj);
+-    // for (auto e : adj) {
+-    //     std::cout << " dst=" << e.destination() << std::endl;        
+-    // }
++    std::vector<value_t> values(graph_num, infinity);
++    auto active_in = std::make_unique<Bitmap>(graph_num);
++    auto active_out = std::make_unique<Bitmap>(graph_num);
++    active_in->set_bit(root);
++    values[root] = 0;
++    uint64_t activated = 1;
++    std::atomic<bool> invalid_edge{false};
+ 
++    const auto visit = [&](lsmgraph::VertexId_t src) {
++        // A newer source distance will also be processed from the next frontier.
++        const value_t src_value = __atomic_load_n(&values[src], __ATOMIC_RELAXED);
++        uint64_t changed = 0;
++        const auto relax = [&](lsmgraph::VertexId_t dst, std::string_view payload) {
++            value_t weight = 0;
++            if (payload.empty()) {
++                if (!invalid_edge.exchange(true, std::memory_order_relaxed))
++                    std::cerr << "SSSP: empty weight src=" << src << " dst=" << dst << '\n';
++                return;
++            }
++            const auto parsed = std::from_chars(payload.data(), payload.data() + payload.size(), weight);
++            if (parsed.ec != std::errc{} || parsed.ptr != payload.data() + payload.size() ||
++                weight < 0 || dst >= graph_num || src_value == infinity ||
++                src_value >= infinity - weight) {
++                if (!invalid_edge.exchange(true, std::memory_order_relaxed))
++                    std::cerr << "SSSP: invalid edge src=" << src << " dst=" << dst
++                              << " source_distance=" << src_value << " property=["
++                              << payload.substr(0, 64) << "]\n";
++                return;
++            }
++            const value_t candidate = src_value + weight;
++            value_t current = __atomic_load_n(&values[dst], __ATOMIC_RELAXED);
++            while (candidate < current) {
++                if (__atomic_compare_exchange_n(&values[dst], &current, candidate, true,
++                                                __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
++                    active_out->set_bit(dst);
++                    ++changed;
++                    break;
++                }
++            }
++        };
++        if (FLAGS_get_edges_type == "vector") {
++            std::vector<lsmgraph::Edge> adjacent;
++            gStore->get_edges(src, adjacent);
++            for (const auto& edge : adjacent) {
++                const auto payload = edge.property();
++                relax(edge.destination(), payload);
++            }
++        } else {
++            for (auto it = gStore->get_edges(src, seq); it.valid(); it.next()) {
++                // edge_data() returns an owning string. Keep it alive through
++                // parsing; a string_view bound to that temporary would dangle.
++                const auto payload = it.edge_data();
++                relax(it.dst_id(), payload);
++            }
++        }
++        return changed;
++    };
+ 
+-    int step = 0;
+-    while (activated > 0) {
+-      std::cout << "step=" << (++step) << " activated=" << activated << std::endl;
+-      activated = 0;
+-      active_out->clear();
+-      assert(step <= graph_num);
+-      // #pragma omp parallel for
+-      #pragma omp parallel for num_threads(FLAGS_thread_num) reduction(+:activated)
+-      for (lsmgraph::VertexId_t begin_v_i = 0; begin_v_i < graph_num; begin_v_i += basic_chunk) {
+-        lsmgraph::VertexId_t v_i = begin_v_i;
+-        unsigned long word = active_in->data[WORD_OFFSET(v_i)];
+-        while (word != 0) {
+-          if (word & 1) {
+-            // std::cout << "deal src=" << v_i << std::endl;
+-            activated += F(v_i);
+-          }
+-          v_i++;
+-          word = word >> 1;
++    uint64_t step = 0;
++    while (activated != 0) {
++        std::cout << "step=" << (++step) << " activated=" << activated << std::endl;
++        activated = 0;
++        active_out->clear();
++        #pragma omp parallel for num_threads(FLAGS_thread_num) reduction(+:activated)
++        for (lsmgraph::VertexId_t begin = 0; begin < graph_num; begin += 64) {
++            auto vertex = begin;
++            auto word = active_in->data[WORD_OFFSET(begin)];
++            while (word != 0) {
++                if (word & 1) activated += visit(vertex);
++                ++vertex;
++                word >>= 1;
++            }
+         }
+-      }
+-      std::swap(active_in, active_out);
++        // The OpenMP barrier completes distance/frontier publication before
++        // reading either array in the next round.
++        if (invalid_edge.load(std::memory_order_relaxed)) {
++            std::cerr << "SSSP: invalid non-negative integer weight, destination or distance overflow\n";
++            return 1;
++        }
++        std::swap(active_in, active_out);
+     }
+ 
+-    value_t sum = 0;
++    // A wide reduction prevents signed overflow in the diagnostic sum itself.
++    unsigned __int128 sum = 0;
+     #pragma omp parallel for num_threads(FLAGS_thread_num) reduction(+:sum)
+-    for (vertex_t i = 0; i < graph_num; i++) {
+-      if (values[i] != DEFAULT_VALUE) {
+-        sum += values[i];
+-      }
+-      // std::cout << "vid=" << i << " values=" << values[i] << std::endl;
++    for (lsmgraph::VertexId_t i = 0; i < graph_num; ++i) {
++        if (values[i] != infinity) sum += static_cast<uint64_t>(values[i]);
+     }
+-    std::cout << " sum=" << sum << std::endl;
+-  delete active_in;
+-  delete active_out;
+-  return 0;
++    if (sum > static_cast<uint64_t>(infinity)) {
++        std::cerr << "SSSP: distance sum exceeds int64_t\n";
++        return 1;
++    }
++    std::cout << " sum=" << static_cast<value_t>(sum) << std::endl;
++    if (result) *result = std::move(values);
++    return 0;
+ }
+--- committed/app/bfs.h
++++ benchmark/app/bfs.h
+@@ -12,7 +12,7 @@
+ 
+ using value_t = int64_t;
+ 
+-int run_bfs(lsmgraph::LSMGraph *gStore,const lsmgraph::SequenceNumber_t seq = lsmgraph::MAX_SEQ_ID) {
++int run_bfs(lsmgraph::LSMGraph *gStore,const lsmgraph::SequenceNumber_t seq = lsmgraph::MAX_SEQ_ID, std::vector<value_t>* result = nullptr) {
+     vertex_t graph_num = gStore->get_max_vertex_num();
+     value_t DEFAULT_VALUE = std::numeric_limits<value_t>::max();
+     // lsmgraph::VertexId_t root = 0;
+@@ -130,6 +130,7 @@
+ // std::cout << " find_trav_comp_time=" << find_trav_comp_time << std::endl;
+ 
+ 
++  if (result) *result = std::move(values);
+   delete visited;
+   delete active_in;
+   delete active_out;
+--- committed/test/test_read_write.cpp
++++ benchmark/test/test_read_write.cpp
+@@ -40,6 +40,7 @@
+ #include "app/bfs.h"
+ #include "app/tc.h"
+ #include "app/sssp.h"
++#include "test/soc_live_verify.h"
+ #include "app/pagerank.h"
+ #include "app/scan.h"
+ #include "app/khop.h"
+@@ -132,6 +133,9 @@
+   } else {
+     std::cout << " no shuffle edges." << std::endl;
+   }
++  uint64_t ordered_hash=1469598103934665603ull;
++  for (const auto& edge:graphdata.edges_pairs) {ordered_hash=(ordered_hash^edge.first)*1099511628211ull;ordered_hash=(ordered_hash^edge.second)*1099511628211ull;}
++  std::cout<<"[INPUT_ORDER_FNV64] "<<ordered_hash<<std::endl;
+   double over = utils::get_memory_usage();
+   printf("  @Load dataset Memory usage(GB): %.3f\n", over - before);
+ }
+@@ -499,17 +503,18 @@
+       double before = utils::get_memory_usage();
+       for (int i = 0; i < repeat_time; i++) {
+         std::cout << "  alg_app: " << alg_app << std::endl;
++        std::vector<int64_t> soc_result;
+         std::chrono::steady_clock::time_point t1 = std::chrono::steady_clock::now();
+         vertex_t vertex_num = graphdata.node_num;
+         double before = utils::get_memory_usage();
+         if (alg_app == "bfs") {
+-          run_bfs(txn, seq);
++          if (run_bfs(txn, seq, &soc_result)) throw std::runtime_error("BFS failed");
+         } else if (alg_app == "cc") {
+           run_cc(txn, seq);
+         } else if (alg_app == "tc") {
+           run_tc(txn, seq);
+         } else if (alg_app == "sssp") {
+-          run_sssp(txn, seq);
++          if (run_sssp(txn, seq, &soc_result)) throw std::runtime_error("SSSP failed");
+         } else if (alg_app == "pagerank") {
+           run_pagerank(*txn, seq);
+         } else if (alg_app == "ppr") {
+@@ -532,6 +537,11 @@
+         std::cout << " run_time=" << time_span.count() 
+                   << " run_mem=" << (over - before)
+                   << std::endl;
++        if (const char* result_root=std::getenv("LSMG_SOC_RESULTS")) {
++          std::ofstream output(std::string(result_root)+"/"+alg_app+"-"+std::to_string(i)+".bin", std::ios::binary);
++          output.write(reinterpret_cast<const char*>(soc_result.data()),soc_result.size()*sizeof(int64_t));
++          if (!output) throw std::runtime_error("algorithm result output failed");
++        }
+         utils::get_io_info(alg_app + "_" + std::to_string(i) + "_");
+       }
+ 
+@@ -746,12 +756,11 @@
+         }
+         double delta_compaction_seconds =
+             txn->GetLastDeltaCompactionSeconds();
+-        double three_layer_seconds = 0;
+-        if (FLAGS_three_layer_file_compaction) {
+-          auto start = std::chrono::steady_clock::now();
++        auto maintenance_start = std::chrono::steady_clock::now();
++        if (FLAGS_three_layer_file_compaction)
+           static_cast<lsmgraph::LSMStore*>(txn)->CompactThreeLayerFilesToBottom();
+-          three_layer_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count();
+-        }
++        else {txn->WaitForBackgroundFlush(); txn->ForceCompactL0(); txn->WaitForBackgroundFlush();}
++        double three_layer_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now()-maintenance_start).count();
+         if (write_timing_valid) {
+           double total_write_seconds = write_phase1_seconds
+                                      + write_phase2_seconds
+@@ -767,7 +776,7 @@
+                     << delta_compaction_seconds << std::endl;
+           std::cout << "  @Write total time(sec): "
+                     << total_write_seconds << std::endl;
+-          std::cout << "  @Three-layer file compaction time(sec): " << three_layer_seconds << std::endl;
++          std::cout << "  @Sealed write-end maintenance time(sec): " << three_layer_seconds << std::endl;
+           std::cout << "  # of write: " << total_write_edges << std::endl;
+           if (total_write_seconds > 0.0) {
+             std::cout << "  @Write overall DPS: "
+@@ -879,6 +888,7 @@
+ 
+     std::cout << "\n******** Finish all the tests! **************\n\n" << std::endl;
+ 
++    VerifySocLive(txn);
+     delete txn;
+     std::cout << "finish." << std::endl;
+ 
+--- committed/CMakeLists.txt
++++ benchmark/CMakeLists.txt
+@@ -254,3 +254,7 @@
+         src/flags.cc
+         )
+ target_link_libraries(total_test LSMGraph -lgflags)
++
++add_executable(test_soc_sssp test/test_soc_sssp.cpp src/flags.cc)
++target_link_libraries(test_soc_sssp LSMGraph -lgflags)
++add_test(NAME soc-sssp-correctness COMMAND test_soc_sssp)

@@ -1,0 +1,16 @@
+--- DB4-shared-reader-repair
++++ DB4-matched-sealed-barrier
+@@ -742,8 +742,12 @@
+         }
+         double delta_compaction_seconds =
+             txn->GetLastDeltaCompactionSeconds();
++        auto sealed_start = std::chrono::steady_clock::now();
++        txn->WaitForBackgroundFlush(); txn->ForceCompactL0(); txn->WaitForBackgroundFlush();
++        double sealed_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now()-sealed_start).count();
++        std::cout << "  @Sealed preparation time(sec): " << sealed_seconds << std::endl;
+         if (write_timing_valid) {
+-          double total_write_seconds = write_phase1_seconds
++          double total_write_seconds = sealed_seconds + write_phase1_seconds
+                                      + write_phase2_seconds
+                                      + delta_compaction_seconds;
+           size_t total_write_edges = graphdata.edges_pairs.size();

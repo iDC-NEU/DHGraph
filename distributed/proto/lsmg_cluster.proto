@@ -1,0 +1,298 @@
+syntax = "proto3";
+
+package lsmg.distributed.v1;
+
+enum PlacementState {
+  PLACEMENT_NORMAL = 0;
+  PLACEMENT_PROMOTING = 1;
+  PLACEMENT_MIGRATING = 2;
+  PLACEMENT_SPLIT = 3;
+  PLACEMENT_ABORTED = 4;
+}
+
+enum EdgeWriteKind {
+  WRITE_NORMAL_INPUT = 0;
+  WRITE_STATIC_SPLIT = 1;
+  WRITE_MIGRATION_SNAPSHOT = 2;
+  WRITE_MIGRATION_DELTA = 3;
+  WRITE_DYNAMIC_SPLIT = 4;
+}
+
+message RequestMeta {
+  uint64 request_id = 1;
+  uint64 cluster_epoch = 2;
+}
+
+message HealthRequest {}
+
+message HealthResponse {
+  bool success = 1;
+  string error_message = 2;
+  uint32 api_version = 3;
+  uint32 node_id = 4;
+  bool sealed = 5;
+}
+
+message InitVerticesRequest {
+  RequestMeta meta = 1;
+  uint64 max_vertex_id = 2;
+}
+
+message InitVerticesResponse {
+  bool success = 1;
+  string error_message = 2;
+  uint64 initialized_vertices = 3;
+}
+
+message EdgeRecord {
+  uint64 src_id = 1;
+  uint64 dst_id = 2;
+  string property = 3;
+  EdgeWriteKind write_kind = 4;
+  uint64 placement_epoch = 5;
+  uint32 virtual_shard_id = 6;
+}
+
+// Placement metadata exists only for vertices whose adjacency is split across
+// storage nodes. Vertices absent from this table retain the implicit
+// vertex_id % node_count placement.
+message VertexPlacement {
+  uint64 vertex_id = 1;
+  uint64 degree = 2;
+  uint32 home_node = 3;
+  repeated uint32 member_nodes = 4;
+  uint64 placement_epoch = 5;
+  uint32 hash_version = 6;
+  PlacementState state = 7;
+  uint32 virtual_shard_count = 8;
+  repeated uint32 virtual_shard_nodes = 9;
+  uint64 promotion_degree = 10;
+  uint64 migrated_edges = 11;
+  uint64 migration_batches = 12;
+  uint32 migration_progress = 13;
+  string failure_reason = 14;
+}
+
+message InstallPlacementsRequest {
+  RequestMeta meta = 1;
+  repeated VertexPlacement placements = 2;
+}
+
+message InstallPlacementsResponse {
+  bool success = 1;
+  string error_message = 2;
+  uint64 installed_placements = 3;
+}
+
+message UpdatePlacementRequest {
+  RequestMeta meta = 1;
+  VertexPlacement placement = 2;
+}
+
+message UpdatePlacementResponse {
+  bool success = 1;
+  string error_message = 2;
+}
+
+message GetPlacementSnapshotRequest {
+  RequestMeta meta = 1;
+}
+
+message GetPlacementSnapshotResponse {
+  bool success = 1;
+  string error_message = 2;
+  repeated VertexPlacement placements = 3;
+}
+
+message PutEdgeBatchRequest {
+  RequestMeta meta = 1;
+  repeated EdgeRecord edges = 2;
+}
+
+message PutEdgeBatchResponse {
+  bool success = 1;
+  string error_message = 2;
+  uint64 inserted_edges = 3;
+}
+
+message GetNeighborsRequest {
+  RequestMeta meta = 1;
+  uint64 vertex_id = 2;
+  uint64 expected_placement_epoch = 3;
+  uint64 snapshot_sequence = 4;
+  bool use_snapshot = 5;
+}
+
+message Neighbor {
+  uint64 dst_id = 1;
+  string property = 2;
+}
+
+message GetNeighborsResponse {
+  bool success = 1;
+  string error_message = 2;
+  repeated Neighbor neighbors = 3;
+}
+
+message BatchVertexRequest {
+  uint64 vertex_id = 1;
+  uint64 expected_placement_epoch = 2;
+}
+
+message BatchGetNeighborsRequest {
+  RequestMeta meta = 1;
+  repeated BatchVertexRequest vertices = 2;
+  uint64 snapshot_sequence = 3;
+  bool use_snapshot = 4;
+  bool compact_dst_only = 5;
+  // Return destination ids plus server-parsed int64 edge weights. This keeps
+  // weighted graph algorithms on the compact streaming path.
+  bool compact_with_int64_weight = 6;
+}
+
+message BatchVertexNeighbors {
+  uint64 vertex_id = 1;
+  repeated uint64 dst_ids = 2 [packed = true];
+  bool vertex_complete = 3;
+  // Aligned one-to-one with dst_ids when compact_with_int64_weight is set.
+  repeated int64 weights = 4 [packed = true];
+}
+
+message BatchGetNeighborsResponse {
+  bool success = 1;
+  string error_message = 2;
+  uint64 vertex_id = 3;
+  repeated Neighbor neighbors = 4;
+  bool vertex_complete = 5;
+  repeated BatchVertexNeighbors vertex_batches = 6;
+}
+
+message RelaxVertexRequest {
+  uint64 vertex_id = 1;
+  uint64 source_distance = 2;
+  uint64 expected_placement_epoch = 3;
+}
+
+message BatchRelaxRequest {
+  RequestMeta meta = 1;
+  repeated RelaxVertexRequest vertices = 2;
+  uint64 vertex_count = 3;
+  uint32 worker_count = 4;
+}
+
+message OwnerRelaxationBatch {
+  uint32 owner = 1;
+  repeated uint64 dst_ids = 2 [packed = true];
+  repeated uint64 candidate_distances = 3 [packed = true];
+}
+
+message BatchRelaxResponse {
+  bool success = 1;
+  string error_message = 2;
+  repeated OwnerRelaxationBatch owner_batches = 3;
+  // Number of physical edges that passed placement filtering and participated
+  // in a valid relaxation for this RPC.
+  uint64 expanded_edges = 4;
+  // Number of candidates returned after server-side min aggregation.
+  uint64 returned_candidates = 5;
+  // expanded_edges and returned_candidates are valid only when final is true.
+  bool final = 6;
+}
+
+message OnlineCheckpointRequest {
+  RequestMeta meta = 1;
+}
+
+message OnlineCheckpointResponse {
+  bool success = 1;
+  string error_message = 2;
+  uint32 node_id = 3;
+  uint64 snapshot_sequence = 4;
+  uint64 placement_epoch = 5;
+}
+
+message GetMigrationSnapshotRequest {
+  RequestMeta meta = 1;
+  uint64 vertex_id = 2;
+  uint64 placement_epoch = 3;
+}
+
+message CleanupMigratedVertexRequest {
+  RequestMeta meta = 1;
+  uint64 vertex_id = 2;
+  uint64 placement_epoch = 3;
+}
+
+message CleanupMigratedVertexResponse {
+  bool success = 1;
+  string error_message = 2;
+}
+
+message SealRequest {
+  RequestMeta meta = 1;
+}
+
+message SealResponse {
+  bool success = 1;
+  string error_message = 2;
+}
+
+message NodeStatsRequest {
+  RequestMeta meta = 1;
+}
+
+message NodeStatsResponse {
+  bool success = 1;
+  string error_message = 2;
+  uint32 node_id = 3;
+  uint64 initialized_vertices = 4;
+  uint64 written_edges_since_start = 5;
+  uint64 database_bytes = 6;
+  bool sealed = 7;
+  uint64 write_rpc_count = 8;
+  uint64 write_rpc_time_us = 9;
+  uint64 neighbor_rpc_count = 10;
+  uint64 neighbor_edges_returned = 11;
+  uint64 neighbor_rpc_time_us = 12;
+  uint64 split_vertex_count = 13;
+  uint64 split_edges_since_start = 14;
+  uint64 migrating_edges = 15;
+  uint64 pending_write_edges = 16;
+  uint64 virtual_shard_count = 17;
+  uint64 migration_snapshot_edges = 18;
+  uint64 migration_delta_edges = 19;
+  uint64 background_flush_count = 20;
+  uint64 background_flush_time_us = 21;
+  uint64 background_compaction_count = 22;
+  uint64 background_compaction_time_us = 23;
+  uint64 max_delta_chain = 24;
+  uint64 current_delta_count = 25;
+  uint64 seal_wait_background_time_us = 26;
+  uint64 seal_tail_flush_time_us = 27;
+  uint64 seal_delta_compaction_time_us = 28;
+  uint64 seal_release_memory_time_us = 29;
+}
+
+service LsmgStorageService {
+  rpc Health(HealthRequest) returns (HealthResponse);
+  rpc InitVertices(InitVerticesRequest) returns (InitVerticesResponse);
+  rpc InstallPlacements(InstallPlacementsRequest)
+      returns (InstallPlacementsResponse);
+  rpc UpdatePlacement(UpdatePlacementRequest)
+      returns (UpdatePlacementResponse);
+  rpc GetPlacementSnapshot(GetPlacementSnapshotRequest)
+      returns (GetPlacementSnapshotResponse);
+  rpc PutEdgeBatch(PutEdgeBatchRequest) returns (PutEdgeBatchResponse);
+  rpc GetNeighbors(GetNeighborsRequest) returns (stream GetNeighborsResponse);
+  rpc BatchGetNeighbors(BatchGetNeighborsRequest)
+      returns (stream BatchGetNeighborsResponse);
+  rpc BatchRelax(BatchRelaxRequest) returns (stream BatchRelaxResponse);
+  rpc OnlineCheckpoint(OnlineCheckpointRequest)
+      returns (OnlineCheckpointResponse);
+  rpc GetMigrationSnapshot(GetMigrationSnapshotRequest)
+      returns (stream GetNeighborsResponse);
+  rpc CleanupMigratedVertex(CleanupMigratedVertexRequest)
+      returns (CleanupMigratedVertexResponse);
+  rpc Seal(SealRequest) returns (SealResponse);
+  rpc GetNodeStats(NodeStatsRequest) returns (NodeStatsResponse);
+}

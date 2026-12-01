@@ -1,0 +1,32 @@
+--- production
++++ scaled
+@@ -27,23 +27,23 @@
+ 
+ namespace lsmgraph
+ {
+-    #define MAX_TABLE_SIZE (64*(1<<20)/1) //(10280 + 24 * 7) //32*(1<<20)  // 2M
++    #define MAX_TABLE_SIZE (1048576) //(10280 + 24 * 7) //32*(1<<20)  // 2M
+     // Bloom filters have been removed. This virtual reserve keeps the
+     // memtable/efile capacity and the compaction file-full threshold identical
+     // to the previous bloom-enabled layout (max_edge_num ~3990003), so removing
+     // the on-disk filter region does not silently grow capacity, change flush
+     // timing, or re-expose the write-path overflow seen in the work18 bloom-off
+     // experiment.
+-    #define SST_CAPACITY_RESERVE (26150110/8)
++    #define SST_CAPACITY_RESERVE (65536)
+     const int HEADER_SIZE = sizeof(Header);
+ 
+     /************************** compaction config *****************************/
+     // set th level num and efile size for each level.
+-    const size_t BODY_BUFFER_SIZE = (4*(1<<20) / sizeof(EdgeBody_t)); //1024000;
+-    const size_t PROPERTY_BUFFER_SIZE = (4*(1<<20)); // 约定: buffer容量必须大于单条边属性！！！
+-    const size_t MAX_EFILE_SiZE = 64*(1<<20)/1; /// 64*(1<<20); // xMB  // debug: (10280 + 24 * 7)
++    const size_t BODY_BUFFER_SIZE = (65536 / sizeof(EdgeBody_t)); //1024000;
++    const size_t PROPERTY_BUFFER_SIZE = (65536); // 约定: buffer容量必须大于单条边属性！！！
++    const size_t MAX_EFILE_SiZE = 1048576; /// 64*(1<<20); // xMB  // debug: (10280 + 24 * 7)
+     const int MAX_INDEX_NUM = (MAX_TABLE_SIZE - HEADER_SIZE - SST_CAPACITY_RESERVE) / sizeof(EdgeBody_t) + 1; //哨兵; //assumption: an efile has less than 4096 indexes // 注意！！！！！！MAX_TABLE_SIZE这个值会导致浪费！！！！！
+-    const int LEVEL_FILE_RATIO = 10; // default 10
++    const int LEVEL_FILE_RATIO = 2; // default 10
+     
+     static int BINARY_THRESHOLD_FIND_EDGE = 20; // find_edge_from_file_with_cache
+ 
